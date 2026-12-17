@@ -77,8 +77,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        MaterialTheme {
-            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        val flexerColors = darkColorScheme(
+            primary = androidx.compose.ui.graphics.Color(0xFF8AB4F8),
+            secondary = androidx.compose.ui.graphics.Color(0xFF80CBC4),
+            background = androidx.compose.ui.graphics.Color(0xFF101318),
+            surface = androidx.compose.ui.graphics.Color(0xFF191E26),
+            onBackground = androidx.compose.ui.graphics.Color(0xFFE6EAF0),
+            onSurface = androidx.compose.ui.graphics.Color(0xFFE6EAF0)
+        )
+        MaterialTheme(colorScheme = flexerColors) {
+            Surface(Modifier.fillMaxSize(), color = flexerColors.background) {
                 Column(Modifier.fillMaxSize().padding(20.dp)) {
                     Text("Flexer", style = MaterialTheme.typography.headlineLarge)
                     Text("Combine files locally on your device.", style = MaterialTheme.typography.bodyMedium)
@@ -151,9 +159,19 @@ class MainActivity : ComponentActivity() {
         when (output) {
             OutputKind.ZIP -> contentResolver.openOutputStream(destination)!!.use { raw ->
                 ZipOutputStream(raw).use { zip ->
+                    val usedNames = mutableSetOf<String>()
                     items.forEachIndexed { index, item ->
                         val safeName = item.name.substringAfterLast('/').ifBlank { "file_${index + 1}" }
-                        zip.putNextEntry(ZipEntry(uniqueName(safeName, index)))
+                        var entryName = uniqueName(safeName, index)
+                        val dot = entryName.lastIndexOf('.').takeIf { it > 0 } ?: entryName.length
+                        val stem = entryName.substring(0, dot)
+                        val suffix = entryName.substring(dot)
+                        var duplicate = 2
+                        while (!usedNames.add(entryName)) {
+                            entryName = "${stem}_${duplicate}${suffix}"
+                            duplicate++
+                        }
+                        zip.putNextEntry(ZipEntry(entryName))
                         contentResolver.openInputStream(item.uri)!!.use { it.copyTo(zip) }
                         zip.closeEntry()
                     }
@@ -179,7 +197,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun mergePdf(items: List<PickedFile>, destination: Uri) {
-        val merger = org.apache.pdfbox.multipdf.PDFMergerUtility()
+        val merger = com.tom_roush.pdfbox.multipdf.PDFMergerUtility()
         val tempFiles = mutableListOf<java.io.File>()
         try {
             items.forEach { item ->
@@ -192,12 +210,12 @@ class MainActivity : ComponentActivity() {
                     item.mime.startsWith("image/") || lower.matches(Regex(".*\\.(png|jpe?g|webp|bmp)$")) -> {
                         val bitmap = contentResolver.openInputStream(item.uri)!!.use { android.graphics.BitmapFactory.decodeStream(it) }
                             ?: error("Could not read image ${item.name}")
-                        val document = org.apache.pdfbox.pdmodel.PDDocument()
+                        val document = com.tom_roush.pdfbox.pdmodel.PDDocument()
                         try {
-                            val page = org.apache.pdfbox.pdmodel.PDPage(org.apache.pdfbox.pdmodel.common.PDRectangle(bitmap.width.toFloat().coerceAtLeast(1f), bitmap.height.toFloat().coerceAtLeast(1f)))
+                            val page = com.tom_roush.pdfbox.pdmodel.PDPage(com.tom_roush.pdfbox.pdmodel.common.PDRectangle(bitmap.width.toFloat().coerceAtLeast(1f), bitmap.height.toFloat().coerceAtLeast(1f)))
                             document.addPage(page)
-                            val image = org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory.createFromImage(document, bitmap)
-                            org.apache.pdfbox.pdmodel.PDPageContentStream(document, page).use { stream ->
+                            val image = com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory.createFromImage(document, bitmap)
+                            com.tom_roush.pdfbox.pdmodel.PDPageContentStream(document, page).use { stream ->
                                 stream.drawImage(image, 0f, 0f, page.mediaBox.width, page.mediaBox.height)
                             }
                             document.save(temp)
@@ -207,14 +225,14 @@ class MainActivity : ComponentActivity() {
                 }
                 merger.addSource(temp)
             }
-            merger.destinationFileName = "unused.pdf"
-            contentResolver.openOutputStream(destination)!!.use { output ->
-                merger.mergeDocuments(org.apache.pdfbox.io.MemoryUsageSetting.setupMainMemoryOnly())
-                val merged = java.io.File(cacheDir, "flexer_merged_${System.nanoTime()}.pdf")
-                // Merge to a temporary destination, then copy to the selected document.
+            val merged = java.io.File.createTempFile("flexer_merged_", ".pdf", cacheDir)
+            try {
                 merger.destinationFileName = merged.absolutePath
-                merger.mergeDocuments(org.apache.pdfbox.io.MemoryUsageSetting.setupMainMemoryOnly())
-                merged.inputStream().use { it.copyTo(output) }
+                merger.mergeDocuments(com.tom_roush.pdfbox.io.MemoryUsageSetting.setupMainMemoryOnly())
+                contentResolver.openOutputStream(destination)!!.use { output ->
+                    merged.inputStream().use { input -> input.copyTo(output) }
+                }
+            } finally {
                 merged.delete()
             }
         } finally { tempFiles.forEach { it.delete() } }
