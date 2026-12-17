@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun FlexerScreen() {
         val files = remember { mutableStateListOf<PickedFile>() }
-        var kind by remember { mutableStateOf(OutputKind.ZIP) }
+        var kind by remember { mutableStateOf(OutputKind.PDF) }
         var expanded by remember { mutableStateOf(false) }
         var busy by remember { mutableStateOf(false) }
         var message by remember { mutableStateOf("Add files to begin.") }
