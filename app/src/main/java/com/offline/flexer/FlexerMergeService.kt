@@ -85,23 +85,7 @@ class FlexerMergeService : Service() {
 
     private fun mergeFiles(files: List<ServicePickedFile>, kind: ServiceOutputKind, destination: Uri) {
         when (kind) {
-            ServiceOutputKind.ZIP -> contentResolver.openOutputStream(destination)!!.use { raw ->
-                ZipOutputStream(raw).use { zip ->
-                    val used = mutableSetOf<String>()
-                    files.forEachIndexed { index, file ->
-                        val base = cleanName(file.name, index)
-                        var entry = base
-                        val dot = base.lastIndexOf('.').takeIf { it > 0 } ?: base.length
-                        val stem = base.substring(0, dot)
-                        val ext = base.substring(dot)
-                        var n = 2
-                        while (!used.add(entry)) { entry = "${stem}_${n++}${ext}" }
-                        zip.putNextEntry(ZipEntry(entry))
-                        contentResolver.openInputStream(file.uri)!!.use { it.copyTo(zip) }
-                        zip.closeEntry()
-                    }
-                }
-            }
+            ServiceOutputKind.ZIP -> createVerifiedZip(files, destination)
             ServiceOutputKind.BINARY -> contentResolver.openOutputStream(destination)!!.use { out ->
                 files.forEach { file -> contentResolver.openInputStream(file.uri)!!.use { it.copyTo(out) } }
             }
@@ -115,6 +99,68 @@ class FlexerMergeService : Service() {
                 }
             }
             ServiceOutputKind.PDF -> mergePdf(files, destination)
+        }
+    }
+
+
+    /**
+     * Stage and verify every selected input before touching the destination.
+     * Some document providers can return an empty stream for a stale/unreadable
+     * URI; never publish a ZIP containing silent zero-byte entries.
+     */
+    private fun createVerifiedZip(files: List<ServicePickedFile>, destination: Uri) {
+        val staged = mutableListOf<Pair<ServicePickedFile, java.io.File>>()
+        val zipFile = java.io.File.createTempFile("flexer_output_", ".zip", cacheDir)
+        try {
+            files.forEachIndexed { index, file ->
+                val source = contentResolver.openInputStream(file.uri)
+                    ?: error("Cannot open selected file: ${file.name}. Please select it again.")
+                val temp = java.io.File.createTempFile("flexer_input_${index}_", ".tmp", cacheDir)
+                staged.add(file to temp)
+                val copied = source.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+                require(copied > 0L && temp.length() > 0L) {
+                    "The selected file '${file.name}' returned 0 bytes. It was not added. Re-select the original file and try again."
+                }
+            }
+
+            ZipOutputStream(zipFile.outputStream().buffered()).use { zip ->
+                val used = mutableSetOf<String>()
+                staged.forEachIndexed { index, pair ->
+                    val (file, temp) = pair
+                    val base = cleanName(file.name, index)
+                    var entry = base
+                    val dot = base.lastIndexOf('.').takeIf { it > 0 } ?: base.length
+                    val stem = base.substring(0, dot)
+                    val ext = base.substring(dot)
+                    var n = 2
+                    while (!used.add(entry)) { entry = "${stem}_${n++}${ext}" }
+                    zip.putNextEntry(ZipEntry(entry))
+                    temp.inputStream().buffered().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
+            }
+
+            java.util.zip.ZipFile(zipFile).use { check ->
+                val entries = check.entries()
+                var count = 0
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    require(!entry.isDirectory && entry.size > 0L) {
+                        "ZIP verification failed: '${entry.name}' is empty."
+                    }
+                    count++
+                }
+                require(count == files.size) {
+                    "ZIP verification failed: expected ${files.size} files but found $count."
+                }
+            }
+
+            contentResolver.openOutputStream(destination, "wt")?.use { output ->
+                zipFile.inputStream().buffered().use { it.copyTo(output) }
+            } ?: error("Cannot write to the selected destination.")
+        } finally {
+            staged.forEach { it.second.delete() }
+            zipFile.delete()
         }
     }
 
