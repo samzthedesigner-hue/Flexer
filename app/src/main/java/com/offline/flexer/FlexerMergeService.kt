@@ -4,6 +4,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
+import android.os.ParcelFileDescriptor
+import android.text.TextPaint
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -148,6 +159,18 @@ class FlexerMergeService : Service() {
                     require(!entry.isDirectory && entry.size > 0L) {
                         "ZIP verification failed: '${entry.name}' is empty."
                     }
+                    var actualBytes = 0L
+                    check.getInputStream(entry).use { input ->
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            actualBytes += read
+                        }
+                    }
+                    require(actualBytes == entry.size && actualBytes > 0L) {
+                        "ZIP verification failed: '${entry.name}' has missing or corrupt content."
+                    }
                     count++
                 }
                 require(count == files.size) {
@@ -164,55 +187,184 @@ class FlexerMergeService : Service() {
         }
     }
 
+    /**
+     * Text-first document compilation: extract native text from TXT/PDF, use
+     * bundled on-device ML Kit OCR for images and scanned/image-only PDF pages,
+     * then typeset all extracted text into one searchable PDF.
+     */
     private fun mergePdf(files: List<ServicePickedFile>, destination: Uri) {
-        val merger = com.tom_roush.pdfbox.multipdf.PDFMergerUtility()
-        val temps = mutableListOf<java.io.File>()
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        val sections = mutableListOf<String>()
         try {
-            files.forEach { file ->
-                val temp = java.io.File.createTempFile("flexer_", ".pdf", cacheDir)
-                temps.add(temp)
-                val lower = file.name.lowercase()
-                when {
-                    lower.endsWith(".pdf") || file.mime == "application/pdf" ->
-                        contentResolver.openInputStream(file.uri)!!.use { input -> temp.outputStream().use { input.copyTo(it) } }
-                    file.mime.startsWith("image/") || lower.matches(Regex(".*\\.(png|jpe?g|webp|bmp)$")) -> {
-                        val bitmap = contentResolver.openInputStream(file.uri)!!.use { android.graphics.BitmapFactory.decodeStream(it) }
-                            ?: error("Could not read image " + file.name)
-                        val document = com.tom_roush.pdfbox.pdmodel.PDDocument()
-                        try {
-                            val page = com.tom_roush.pdfbox.pdmodel.PDPage(
-                                com.tom_roush.pdfbox.pdmodel.common.PDRectangle(
-                                    bitmap.width.toFloat().coerceAtLeast(1f),
-                                    bitmap.height.toFloat().coerceAtLeast(1f)
-                                )
-                            )
-                            document.addPage(page)
-                            val image = com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory.createFromImage(document, bitmap)
-                            com.tom_roush.pdfbox.pdmodel.PDPageContentStream(document, page).use { stream ->
-                                stream.drawImage(image, 0f, 0f, page.mediaBox.width, page.mediaBox.height)
-                            }
-                            document.save(temp)
-                        } finally {
-                            document.close()
-                            bitmap.recycle()
-                        }
-                    }
-                    else -> error("PDF output accepts PDF files and photos only: " + file.name)
+            files.forEachIndexed { index, file ->
+                val text = extractReadableText(file, recognizer).trim()
+                require(text.isNotBlank()) {
+                    "No readable text could be extracted from '${file.name}'. The PDF was not created."
                 }
-                merger.addSource(temp)
+                sections += "SOURCE ${index + 1}: ${file.name}\n\n$text"
             }
-            val merged = java.io.File.createTempFile("flexer_merged_", ".pdf", cacheDir)
+            val completeText = sections.joinToString("\n\n" + "—".repeat(48) + "\n\n")
+            val tempPdf = java.io.File.createTempFile("flexer_text_", ".pdf", cacheDir)
             try {
-                merger.destinationFileName = merged.absolutePath
-                merger.mergeDocuments(com.tom_roush.pdfbox.io.MemoryUsageSetting.setupMainMemoryOnly())
-                contentResolver.openOutputStream(destination)!!.use { output ->
-                    merged.inputStream().use { it.copyTo(output) }
+                writeTextPdf(completeText, tempPdf)
+                val check = com.tom_roush.pdfbox.pdmodel.PDDocument.load(tempPdf)
+                try {
+                    require(check.numberOfPages > 0) { "PDF verification failed: no pages were generated." }
+                    val extracted = com.tom_roush.pdfbox.text.PDFTextStripper().getText(check)
+                    require(extracted.isNotBlank()) { "PDF verification failed: generated pages contain no selectable text." }
+                } finally {
+                    check.close()
                 }
+                contentResolver.openOutputStream(destination, "wt")?.use { output ->
+                    tempPdf.inputStream().buffered().use { it.copyTo(output) }
+                } ?: error("Cannot write the generated PDF to the selected destination.")
             } finally {
-                merged.delete()
+                tempPdf.delete()
             }
         } finally {
-            temps.forEach { it.delete() }
+            recognizer.close()
+        }
+    }
+
+    private fun extractReadableText(
+        file: ServicePickedFile,
+        recognizer: com.google.mlkit.vision.text.TextRecognizer
+    ): String {
+        val lower = file.name.lowercase()
+        return when {
+            lower.endsWith(".txt") || file.mime.startsWith("text/") -> {
+                contentResolver.openInputStream(file.uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: error("Cannot open text file '${file.name}'.")
+            }
+            lower.endsWith(".pdf") || file.mime == "application/pdf" -> {
+                val pdfFile = copyUriToTemp(file, ".pdf")
+                try {
+                    val nativeText = runCatching {
+                        com.tom_roush.pdfbox.pdmodel.PDDocument.load(pdfFile).use { document ->
+                            com.tom_roush.pdfbox.text.PDFTextStripper().getText(document)
+                        }
+                    }.getOrDefault("").trim()
+                    if (nativeText.length >= 20) nativeText else ocrPdfPages(pdfFile, recognizer)
+                } finally {
+                    pdfFile.delete()
+                }
+            }
+            file.mime.startsWith("image/") || lower.matches(Regex(".*\\.(png|jpe?g|webp|bmp)$")) -> {
+                val bitmap = contentResolver.openInputStream(file.uri)?.use {
+                    android.graphics.BitmapFactory.decodeStream(it)
+                } ?: error("Cannot decode image '${file.name}'.")
+                try { recognizeBitmap(bitmap, recognizer) } finally { bitmap.recycle() }
+            }
+            else -> error("PDF text compilation currently supports TXT, text-based/scanned PDF and images. Unsupported attachment: '${file.name}'.")
+        }
+    }
+
+    private fun copyUriToTemp(file: ServicePickedFile, suffix: String): java.io.File {
+        val temp = java.io.File.createTempFile("flexer_source_", suffix, cacheDir)
+        try {
+            val copied = contentResolver.openInputStream(file.uri)?.use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("Cannot open '${file.name}'.")
+            require(copied > 0L) { "Selected file '${file.name}' is empty." }
+            return temp
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
+        }
+    }
+
+    private fun ocrPdfPages(
+        pdfFile: java.io.File,
+        recognizer: com.google.mlkit.vision.text.TextRecognizer
+    ): String {
+        val result = StringBuilder()
+        val descriptor = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        try {
+            android.graphics.pdf.PdfRenderer(descriptor).use { renderer ->
+                for (pageIndex in 0 until renderer.pageCount) {
+                    renderer.openPage(pageIndex).use { page ->
+                        val scale = minOf(2f, 2400f / maxOf(page.width, page.height).toFloat())
+                        val bitmap = Bitmap.createBitmap(
+                            (page.width * scale).toInt().coerceAtLeast(1),
+                            (page.height * scale).toInt().coerceAtLeast(1),
+                            Bitmap.Config.ARGB_8888
+                        )
+                        try {
+                            page.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            val text = recognizeBitmap(bitmap, recognizer).trim()
+                            if (text.isNotBlank()) result.append("\n[Page ${pageIndex + 1}]\n").append(text)
+                        } finally { bitmap.recycle() }
+                    }
+                }
+            }
+        } finally { descriptor.close() }
+        return result.toString()
+    }
+
+    private fun recognizeBitmap(
+        bitmap: Bitmap,
+        recognizer: com.google.mlkit.vision.text.TextRecognizer
+    ): String {
+        val image = InputImage.fromBitmap(bitmap, 0)
+        return Tasks.await(recognizer.process(image)).text
+    }
+
+    /** Write extracted text as selectable/searchable PDF text, with page wrapping. */
+    private fun writeTextPdf(text: String, output: java.io.File) {
+        val pdf = PdfDocument()
+        val pageWidth = 595
+        val pageHeight = 842
+        val margin = 42f
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 12f
+        }
+        val lineHeight = 18f
+        var pageNumber = 0
+        var page: PdfDocument.Page? = null
+        var canvas: Canvas? = null
+        var y = margin
+
+        fun beginPage() {
+            pageNumber++
+            val info = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create()
+            page = pdf.startPage(info)
+            canvas = page!!.canvas
+            canvas!!.drawColor(Color.WHITE)
+            y = margin
+        }
+        fun endPage() {
+            page?.let { pdf.finishPage(it) }
+            page = null
+            canvas = null
+        }
+        try {
+            beginPage()
+            text.split('\n').forEach { rawLine ->
+                var remaining = rawLine.replace('\t', ' ')
+                if (remaining.isEmpty()) remaining = " "
+                while (remaining.isNotEmpty()) {
+                    if (y + lineHeight > pageHeight - margin) {
+                        endPage()
+                        beginPage()
+                    }
+                    val count = paint.breakText(remaining, true, pageWidth - 2 * margin, null)
+                    val safeCount = count.coerceAtLeast(1)
+                    var line = remaining.substring(0, safeCount)
+                    if (safeCount < remaining.length) {
+                        val split = line.lastIndexOf(' ')
+                        if (split > 0) line = line.substring(0, split)
+                    }
+                    canvas!!.drawText(line, margin, y + paint.textSize, paint)
+                    y += lineHeight
+                    remaining = remaining.substring(line.length).trimStart()
+                }
+            }
+            endPage()
+            output.outputStream().buffered().use { pdf.writeTo(it) }
+        } finally {
+            page?.let { pdf.finishPage(it) }
+            pdf.close()
         }
     }
 
