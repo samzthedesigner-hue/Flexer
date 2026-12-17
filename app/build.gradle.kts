@@ -29,5 +29,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    // Bundled on-device Latin OCR model; no runtime model download or network required.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
