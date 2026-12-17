@@ -1,7 +1,9 @@
 package com.offline.flexer
 
-import android.net.Uri
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -90,6 +92,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val requestNotificationPermission = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) {
+                saveFile.launch("Flexer_merged.${kind.extension}")
+            } else {
+                message = "Notification permission was denied. Enable Flexer notifications in Android Settings before starting a background merge."
+            }
+        }
+
         val flexerColors = darkColorScheme(
             primary = androidx.compose.ui.graphics.Color(0xFF8AB4F8),
             secondary = androidx.compose.ui.graphics.Color(0xFF80CBC4),
@@ -155,7 +167,15 @@ class MainActivity : ComponentActivity() {
                     }
                     Spacer(Modifier.height(12.dp))
                     Button(
-                        onClick = { saveFile.launch("Flexer_merged.${kind.extension}") },
+                        onClick = {
+                            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                saveFile.launch("Flexer_merged.${kind.extension}")
+                            }
+                        },
                         enabled = files.size >= 2 && !busy,
                         modifier = Modifier.fillMaxWidth()
                     ) { Text(if (busy) "Merging…" else "Merge and Save") }
