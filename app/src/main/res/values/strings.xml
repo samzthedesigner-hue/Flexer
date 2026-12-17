@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">Office Suite</string>
-    <string name="home_title">Your workspace</string>
-    <string name="home_subtitle">Documents and tools, stored on your device.</string>
-</resources>

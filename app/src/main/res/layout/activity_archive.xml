@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="20dp" android:background="@color/surface">
- <Button android:id="@+id/archiveBack" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Back"/>
- <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Archive manager" android:textColor="@color/text_primary" android:textSize="28sp" android:textStyle="bold" android:layout_marginTop="12dp"/>
- <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Create ZIP archives from selected files or extract ZIP archives into a folder you choose. Extraction rejects unsafe paths and stops above 512 MB." android:textColor="@color/text_secondary" android:layout_marginTop="8dp"/>
- <Button android:id="@+id/archiveCreate" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Create ZIP archive" android:layout_marginTop="22dp"/>
- <Button android:id="@+id/archiveExtract" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Extract ZIP archive"/>
- <TextView android:id="@+id/archiveStatus" android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="18dp" android:layout_marginTop="16dp" android:background="@drawable/workspace_card" android:text="No archive operation started." android:textColor="@color/text_primary"/>
-</LinearLayout>
